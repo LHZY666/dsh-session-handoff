@@ -1,7 +1,8 @@
 import fs from 'node:fs'
 import vm from 'node:vm'
 import { fileURLToPath } from 'node:url'
-import { describe, expect, test } from 'bun:test'
+import { describe, test } from 'node:test'
+import { expect } from './expect.mjs'
 
 // The client half is a browser bundle: it registers a factory on the DSH module
 // loader instead of exporting ES modules. Evaluate it once with just enough of

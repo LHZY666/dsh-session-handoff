@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Session Handoff",
-    "description": "Live session start time, accumulated work time, and conversation turn count, with a work-time panel for start, last turn end, and total work time; when a configurable turn limit is reached, the model writes a handoff file and the task continues in a new session named “<source title> 第N次交接” inside the same workspace. A manually triggered handoff reports the next step and waits for your confirmation before continuing."
+    "title": "Session Handoff 1.4.1",
+    "description": "1.4.1: Track conversation turns and work time. On session_turn_limit_exceeded, save a handoff and continue in a fresh session in the same workspace, inheriting model and permissions. Include the source session ID and deep link with a concise agent goal. Both automatic and manual handoffs continue under existing authorization."
   }
 }

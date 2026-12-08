@@ -250,7 +250,7 @@ window.__ModuleLoader__.load({
       const [notice, setNotice] = useState(null)
       const [error, setError] = useState(null)
       const [live, setLive] = useState(null)
-      const [settled, setSettled] = useState(false)
+      const [settled, setSettled] = useState(null)
       const rootRef = useRef(null)
       const openedRef = useRef(null)
       const sessionId = typeof props.sessionId === 'string' ? props.sessionId : ''
@@ -277,45 +277,47 @@ window.__ModuleLoader__.load({
         }
       }, [open, clockOpen])
 
-      // The host finishes the transfer after the last turn is committed, so the
-      // projection push never reaches this page. Ask the read-only probe while a
-      // transfer is in flight, then publish the settled value into the store.
+      // Transfers commit after turn/end, without a later projection push. Keep
+      // observing the selected session so a fast error transfer cannot be missed.
       useEffect(() => {
-        if (!transient || sessionId === '') return undefined
+        setLive(null)
+        setSettled(null)
+        openedRef.current = null
+        if (sessionId === '' || guard?.enabled === false) return undefined
         let cancelled = false
         let timer
-        let attempts = 0
-        const tick = () => {
-          attempts += 1
-          fetch(`/session-handoff/api?session=${encodeURIComponent(sessionId)}`)
-            .then((response) => (response.ok ? response.json() : null))
-            .then((data) => {
-              if (cancelled || data === null || !data.guard) return
-              setLive(data)
+        let observedActive = transient || Number(guard?.runStartedAt) > 0
+        const tick = async () => {
+          try {
+            const response = await fetch('/session-handoff/api?session=' + encodeURIComponent(sessionId))
+            const data = response.ok ? await response.json() : null
+            if (cancelled) return
+            if (data?.guard) {
+              setLive({ ...data, sourceSessionId: sessionId })
               if (data.guard.phase === 'transferred') {
-                setSettled(true)
+                if (observedActive) setSettled(sessionId)
                 return
               }
-              if (data.guard.phase === 'failed') return
-              if (attempts < 45) timer = setTimeout(tick, 2000)
-            })
-            .catch(() => {
-              if (!cancelled && attempts < 45) timer = setTimeout(tick, 3000)
-            })
+              observedActive = true
+            }
+          } catch { /* A temporary disconnection is retried on the next tick. */ }
+          if (!cancelled) timer = setTimeout(tick, 2000)
         }
-        timer = setTimeout(tick, 1500)
+        void tick()
         return () => {
           cancelled = true
           clearTimeout(timer)
         }
-      }, [transient, sessionId])
+      }, [sessionId, guard?.enabled])
 
-      const effective = live !== null && live.guard !== undefined ? live.guard : guard
+      // State setters in effects apply on the next render. Bind asynchronous
+      // state to its session so a switch cannot use the previous session's result.
+      const effective = live?.sourceSessionId === sessionId && live.guard !== undefined ? live.guard : guard
 
       // Only a transfer this page watched settle may move the user: opening an
       // already handed-off session must leave the reader where they are.
       useEffect(() => {
-        if (!settled || effective === undefined || effective.phase !== 'transferred') return
+        if (settled !== sessionId || effective === undefined || effective.phase !== 'transferred') return
         const next = typeof effective.newSessionId === 'string' ? effective.newSessionId : ''
         if (next === '' || sessionId === '' || openedRef.current === next) return
         openedRef.current = next
@@ -342,6 +344,7 @@ window.__ModuleLoader__.load({
         maxRounds: guard.maxRounds,
         enabled: guard.enabled,
         autoHandoff: guard.autoHandoff,
+        preemptiveHandoff: guard.preemptiveHandoff,
       }
       const turns = guard.turns || 0
       const maxRounds = settings.maxRounds > 0 ? settings.maxRounds : 100
@@ -372,6 +375,7 @@ window.__ModuleLoader__.load({
           maxRounds: String(maxRounds),
           enabled: settings.enabled !== false,
           autoHandoff: settings.autoHandoff !== false,
+          preemptiveHandoff: settings.preemptiveHandoff === true,
         })
         setNotice(null)
         setError(null)
@@ -402,6 +406,7 @@ window.__ModuleLoader__.load({
             action: 'settings',
             enabled: draft.enabled,
             autoHandoff: draft.autoHandoff,
+            preemptiveHandoff: draft.preemptiveHandoff,
             maxRounds: Number(draft.maxRounds),
           })
           setOverride(data.settings)
@@ -468,7 +473,7 @@ window.__ModuleLoader__.load({
       const hint = transferred
         ? null
         : tier === 3
-          ? (settings.autoHandoff !== false ? `轮次已满（${turns}/${maxRounds}），将自动交接开新会话` : `轮次已满（${turns}/${maxRounds}），请立即交接或开新会话`)
+          ? (settings.preemptiveHandoff ? `轮次已满（${turns}/${maxRounds}），按设置提前交接` : '正在监控 API；出现会话轮数上限错误后自动交接')
           : tier === 2
             ? `轮次已用 ${Math.round(ratio * 100)}%，接近上限，建议尽快开新会话`
             : null
@@ -486,22 +491,29 @@ window.__ModuleLoader__.load({
               h('span', null, hint))
             : null,
           h('div', { className: 'shd-field' },
-            h('span', { className: 'shd-field-label' }, '最大轮次'),
+            h('span', { className: 'shd-field-label' }, '轮次参考上限'),
             h('input', {
               className: 'shd-input',
               type: 'number',
               min: 1,
               step: 1,
-              'aria-label': '最大轮次',
+              'aria-label': '轮次参考上限',
               value: draft.maxRounds,
               onChange: (event) => setDraft({ ...draft, maxRounds: event.target.value }),
             })),
           h('div', { className: 'shd-field' },
-            h('span', { className: 'shd-field-label' }, '达到上限后自动交接'),
+            h('span', { className: 'shd-field-label' }, 'API 限额时自动交接'),
             h(Switch, {
               checked: draft.autoHandoff,
-              label: '达到上限后自动交接',
+              label: 'API 限额时自动交接',
               onChange: (value) => setDraft({ ...draft, autoHandoff: value }),
+            })),
+          h('div', { className: 'shd-field' },
+            h('span', { className: 'shd-field-label' }, '按参考轮次提前交接'),
+            h(Switch, {
+              checked: draft.preemptiveHandoff,
+              label: '按参考轮次提前交接',
+              onChange: (value) => setDraft({ ...draft, preemptiveHandoff: value }),
             })),
           h('div', { className: 'shd-field' },
             h('span', { className: 'shd-field-label' }, '启用监控'),

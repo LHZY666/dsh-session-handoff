@@ -1,7 +1,8 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, test } from 'node:test'
+import { expect } from './expect.mjs'
 
 import { apply } from '../index.js'
 
@@ -26,12 +27,24 @@ class TestHost {
     this.sessionsById = new Map()
     this.agents = new Map()
     this.creates = []
+    this.createRequests = []
     this.prompts = []
     this.renames = []
     this.logs = []
     this.workspaces = []
     this.createFailure = undefined
     this.renameFailure = undefined
+    this.promptFailure = undefined
+    this.promptHook = undefined
+    this.modelFailure = undefined
+    this.permissionFailure = undefined
+    this.currentDirectories = new Map()
+    this.directoryChanges = []
+    this.modelSelections = []
+    this.permissionSelections = []
+    this.permissionPresetsById = new Map()
+    this.sandboxModes = new Map()
+    this.approvalPolicies = new Map()
     this.handler = undefined
     this.listeners = {}
     this.disposers = []
@@ -65,6 +78,7 @@ class TestHost {
       sessionProjections: this.registry,
       sessionController: {
         create: async (request) => {
+          self.createRequests.push(request)
           if (self.createFailure !== undefined && request.workspaceId !== undefined) {
             const error = new Error(self.createFailure.message)
             error.code = self.createFailure.code
@@ -72,19 +86,49 @@ class TestHost {
           }
           const sessionId = `session-cont-${self.creates.length + 1}-0000000000`
           self.creates.push({ ...request, createdId: sessionId })
+          const workspace = self.workspaces.find((item) => item.id === request.workspaceId)
+          self.makeSession(sessionId, { cwd: workspace?.path ?? request.cwd, agentPreset: request.agentPreset })
+          self.makeAgent(sessionId)
+          if (workspace !== undefined) workspace.sessionIds.push(sessionId)
           return { sessionId }
         },
         prompt: async (request) => {
           self.prompts.push(request)
+          await self.promptHook?.(request)
+          if (self.promptFailure !== undefined) throw self.promptFailure
+          const session = self.sessionsById.get(request.sessionId)
+          self.event(session, 'user/message', { content: request.content })
           return { accepted: true }
         },
         rename: async (request) => {
           if (self.renameFailure !== undefined) throw self.renameFailure
           self.renames.push(request)
+          self.event(self.sessionsById.get(request.sessionId), 'session/title', { title: request.title })
           return { title: request.title, seq: 0 }
         },
       },
-      workingDirectory: { get: (session) => session.header.cwd },
+      workingDirectory: {
+        get: (session) => self.currentDirectories.get(session.id) ?? session.header.cwd,
+        set: async (agent, cwd) => {
+          self.currentDirectories.set(agent.session.id, cwd)
+          self.directoryChanges.push({ sessionId: agent.session.id, cwd })
+        },
+      },
+      permissionPresets: {
+        current: (session) => self.permissionPresetsById.get(session.id) ?? 'workspace-write',
+        set: (session, preset) => {
+          if (self.permissionFailure !== undefined) throw self.permissionFailure
+          self.permissionPresetsById.set(session.id, preset)
+          self.permissionSelections.push({ sessionId: session.id, preset })
+        },
+      },
+      sandboxPolicy: {
+        resolve: ({ session }) => ({ mode: self.sandboxModes.get(session.id) ?? 'workspace-write' }),
+      },
+      approval: {
+        config: { policy: 'ask' },
+        overrideOf: (session) => self.approvalPolicies.get(session.id),
+      },
       workspaceRegistry: {
         list: () => self.workspaces,
         get: (id) => self.workspaces.find((workspace) => workspace.id === id),
@@ -116,7 +160,8 @@ class TestHost {
   }
 
   load(config) {
-    apply(this.ctx, config)
+    // Existing threshold regressions opt in; dedicated tests exercise defaults.
+    apply(this.ctx, { preemptiveHandoff: true, ...config })
     return this
   }
 
@@ -130,6 +175,7 @@ class TestHost {
     const header = { id, cwd: this.cwd, agentPreset: 'standard', origin: undefined, ...extra }
     if (createdAt === null) delete header.createdAt
     else header.createdAt = createdAt
+    const host = this
     const session = {
       id,
       header,
@@ -137,13 +183,27 @@ class TestHost {
       snapshotEvents() {
         return this.events
       },
+      append(type, data) {
+        return host.event(this, type, data)
+      },
     }
     this.sessionsById.set(id, session)
     return session
   }
 
   makeAgent(sessionId) {
+    const host = this
+    let selectedModel
     const agent = {
+      session: this.sessionsById.get(sessionId),
+      model: {
+        current: () => selectedModel,
+        select: (model) => {
+          if (host.modelFailure !== undefined) throw host.modelFailure
+          selectedModel = { ...model }
+          host.modelSelections.push({ sessionId, model: selectedModel })
+        },
+      },
       followups: [],
       whenIdle: async () => {},
       followup(message) {
@@ -171,6 +231,8 @@ class TestHost {
   event(session, type, data, time = Date.now()) {
     const event = { type, seq: session.events.length, time, data }
     session.events.push(event)
+    if (type === 'sandbox/mode') this.sandboxModes.set(session.id, data.mode)
+    if (type === 'approval/policy') this.approvalPolicies.set(session.id, data.policy)
     this.emit(session, event)
     return event
   }
@@ -179,7 +241,7 @@ class TestHost {
     for (let turn = from; turn <= to; turn += 1) {
       this.event(session, 'turn/start', { turn })
       this.event(session, 'user/message', { content: [{ type: 'text', text: `question ${turn}` }] })
-      this.event(session, 'assistant/message', { message: { content: [{ type: 'text', text: `answer ${turn}` }] } })
+      this.event(session, 'assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: `answer ${turn}` }] } })
       this.event(session, 'turn/end', { turn })
       await flush()
     }
@@ -275,12 +337,19 @@ afterEach(() => {
   for (const dir of tempRoots) fs.rmSync(dir, { recursive: true, force: true })
 })
 
-function setup(config) {
+function setup(config, { useDefaults = false } = {}) {
   const home = makeTempDir('home')
   const cwd = makeTempDir('cwd')
   process.env.DSH_PROFILE_DIR = home
-  const host = new TestHost({ home, cwd }).load(config)
+  const host = new TestHost({ home, cwd })
+  if (useDefaults) apply(host.ctx, config)
+  else host.load(config)
   return { home, cwd, host }
+}
+
+function rejectedTurn(host, session, turn = 1, error = { code: 'session_turn_limit_exceeded', message: 'API session limit reached' }) {
+  host.event(session, 'turn/start', { turn })
+  return host.event(session, 'turn/end', { turn, reason: { kind: 'error', error } })
 }
 
 describe('session handoff', () => {
@@ -317,6 +386,10 @@ describe('session handoff', () => {
     const resume = host.prompts[0].content.map((block) => block.text).join('')
     expect(resume).toContain('直接继续执行任务')
     expect(resume).not.toContain('等操作者确认')
+    expect(resume).not.toContain('dsh-session:')
+    const body = fs.readFileSync(file, 'utf8')
+    expect(body).toContain('上一会话：' + session.id)
+    expect(body).toContain('引用：dsh-session:')
 
     // Coming back to the old session later produces further turns; none of them
     // may hand off again.
@@ -328,7 +401,7 @@ describe('session handoff', () => {
     expect(stored.newSessionId).toBe(host.creates[0].createdId)
   })
 
-  test('manual handoff tells the continuation to report the next step and wait', async () => {
+  test('manual handoff sends a concise task directly to the next agent', async () => {
     const { home, host } = setup({ enabled: true, autoHandoff: true, maxRounds: 10 })
     const session = host.makeSession('session-aaaabbbb-cccc-dddd-eeee-aaaa1111bbbb')
     const agent = host.makeAgent(session.id)
@@ -355,13 +428,15 @@ describe('session handoff', () => {
 
     expect(host.creates).toHaveLength(1)
     const resume = host.prompts[0].content.map((block) => block.text).join('')
-    expect(resume).toContain('由操作者在第 3 轮手动交接')
-    expect(resume).toContain('先不要继续执行任务')
-    expect(resume).toContain('等操作者确认')
-    expect(resume).not.toContain('直接继续执行任务')
+    expect(resume).toContain('[会话交接/agent]')
+    expect(resume).toContain('上一会话：' + session.id)
+    expect(resume).toContain('目标：')
+    expect(resume).toContain('直接继续执行任务')
+    expect(resume).not.toContain('操作者')
+    expect(resume).not.toContain('先不要继续')
 
     // The trigger is durable: a plugin reload must not silently turn this into
-    // an automatic handoff that races ahead.
+    // automatic trigger; both now continue the task without human-facing copy.
     const stored = readStateFile(home).sessions[session.id]
     expect(stored.trigger).toBe('manual')
     expect(stored.handoffTurn).toBe(3)
@@ -387,6 +462,27 @@ describe('session handoff', () => {
     expect(rebooted.creates).toHaveLength(0)
     expect(rebooted.viewOf(session).phase).toBe('transferred')
     expect(rebooted.viewOf(session).newSessionId).toBe(host.creates[0].createdId)
+  })
+
+  test('does not recover a completed handoff from an orphan history archive', async () => {
+    const { cwd, host } = setup({ preemptiveHandoff: false, maxRounds: 1 })
+    const session = host.makeSession('session-orphan-history-only')
+    await host.turns(session, 1, 1)
+    const archive = handoffFileFor(cwd, session.id).replace(/[.]md$/, '.history.md')
+    writeHandoff(archive)
+    const view = host.viewOf(session)
+    expect(view.phase).toBe('idle')
+    expect(view.handoffFile).toBe('')
+  })
+
+  test('recovers the primary handoff when its history archive sorts first', async () => {
+    const { cwd, host } = setup({ preemptiveHandoff: false, maxRounds: 1 })
+    const session = host.makeSession('session-primary-plus-history')
+    await host.turns(session, 1, 1)
+    const file = handoffFileFor(cwd, session.id)
+    writeHandoff(file.replace(/[.]md$/, '.history.md'))
+    writeHandoff(file)
+    expect(host.viewOf(session).handoffFile).toBe(file)
   })
 
   test('recovers a handoff that happened before this plugin copy loaded', async () => {
@@ -456,8 +552,8 @@ describe('session handoff', () => {
     await flush()
 
     expect(host.creates).toHaveLength(1)
-    // workspaceId and cwd are mutually exclusive for session.create; the
-    // workspace also decides the new session's directory host-side.
+    // workspaceId and cwd are mutually exclusive for session.create; directory
+    // inheritance runs through workingDirectory.set after creation.
     expect(host.creates[0].workspaceId).toBe(workspace.id)
     expect(host.creates[0].cwd).toBeUndefined()
     expect(host.prompts[0].sessionId).toBe(host.creates[0].createdId)
@@ -540,14 +636,24 @@ describe('session handoff', () => {
     expect(title.endsWith(' 第1次交接')).toBe(true)
   })
 
-  test('continues the handoff when naming the continuation fails', async () => {
+  test('keeps a failed naming step retryable before prompting the continuation', async () => {
     const { host } = setup({ enabled: true, autoHandoff: true, maxRounds: 10 })
     const session = host.makeSession('session-aaaabbbb-cccc-dddd-eeee-0f1e2d3c4b5a')
     host.renameFailure = new Error('title service unavailable')
 
     await handoffOnce(host, session)
 
-    expect(host.logs.some((line) => line.includes('接续会话命名失败'))).toBe(true)
+    expect(host.logs.some((line) => line.includes('title service unavailable'))).toBe(true)
+    expect(host.creates).toHaveLength(1)
+    expect(host.prompts).toHaveLength(0)
+    expect(host.viewOf(session).phase).toBe('failed')
+
+    host.renameFailure = undefined
+    const retry = await host.post('handoff', { sessionId: session.id })
+    expect(retry.status).toBe(200)
+    await flush()
+    expect(host.creates).toHaveLength(1)
+    expect(host.renames).toHaveLength(1)
     expect(host.prompts).toHaveLength(1)
     expect(host.viewOf(session).phase).toBe('transferred')
   })
@@ -649,5 +755,382 @@ describe('session handoff', () => {
     const second = await host.post('handoff', { sessionId: session.id })
     expect(second.status).toBe(409)
     expect(agent.followups).toHaveLength(1)
+  })
+})
+
+
+describe('API session turn limit handoff', () => {
+  test('defaults to 100 rounds and waits for an actual API rejection', async () => {
+    const { host } = setup(undefined, { useDefaults: true })
+    const settings = await host.send({ method: 'GET', url: '/session-handoff/api', headers: {} })
+    expect(settings.body.settings.maxRounds).toBe(100)
+    expect(settings.body.settings.preemptiveHandoff).toBe(false)
+    const session = host.makeSession('session-default-policy')
+    const agent = host.makeAgent(session.id)
+    host.event(session, 'turn/start', { turn: 100 })
+    host.event(session, 'turn/end', { turn: 100 })
+    await flush()
+    expect(agent.followups).toHaveLength(0)
+    expect(host.creates).toHaveLength(0)
+    expect(host.viewOf(session).phase).toBe('idle')
+  })
+
+  test('does not preempt at or beyond an explicitly configured MAX threshold', async () => {
+    const { host } = setup({ maxRounds: 2, preemptiveHandoff: false })
+    const session = host.makeSession('session-threshold-disabled')
+    const agent = host.makeAgent(session.id)
+    await host.turns(session, 1, 3)
+    expect(agent.followups).toHaveLength(0)
+    expect(host.creates).toHaveLength(0)
+    expect(host.viewOf(session).phase).toBe('idle')
+  })
+
+  test('persists the preemptive setting and applies it only when explicitly enabled', async () => {
+    const { host } = setup({ maxRounds: 2, preemptiveHandoff: false })
+    const session = host.makeSession('session-threshold-opt-in')
+    const agent = host.makeAgent(session.id)
+    await host.turns(session, 1, 2)
+    const patch = await host.post('settings', { preemptiveHandoff: true })
+    expect(patch.status).toBe(200)
+    expect(patch.body.settings.preemptiveHandoff).toBe(true)
+    await host.turns(session, 3, 3)
+    expect(agent.followups).toHaveLength(1)
+    expect(host.creates).toHaveLength(0)
+  })
+
+  test('writes host fallback history and continues immediately without prompting the rejected agent', async () => {
+    const { home, cwd, host } = setup({ preemptiveHandoff: false })
+    const session = host.makeSession('session-api-error-direct')
+    const agent = host.makeAgent(session.id)
+    agent.whenIdle = () => { throw new Error('rejected agent must not receive another turn') }
+    host.event(session, 'user/message', { content: [{ type: 'text', text: '修复重启后丢失的会话状态' }] })
+    host.event(session, 'assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: '已找到状态持久化入口，下一步补恢复流程。' }] } })
+    rejectedTurn(host, session, 2)
+    await flush()
+
+    expect(agent.followups).toHaveLength(0)
+    expect(host.creates).toHaveLength(1)
+    expect(host.creates[0].cwd).toBe(cwd)
+    expect(host.prompts).toHaveLength(1)
+    expect(host.prompts[0].sessionId).toBe(host.creates[0].createdId)
+    const view = host.viewOf(session)
+    expect(view.phase).toBe('transferred')
+    expect(path.isAbsolute(view.handoffFile)).toBe(true)
+    const handoff = fs.readFileSync(view.handoffFile, 'utf8')
+    const archiveFile = view.handoffFile.replace(/[.]md$/i, '') + '.history.md'
+    const archive = fs.readFileSync(archiveFile, 'utf8')
+    expect(handoff).toContain('session_turn_limit_exceeded')
+    expect(handoff).toContain('修复重启后丢失的会话状态')
+    expect(handoff).toContain('下一步补恢复流程')
+    expect(handoff).toContain(archiveFile)
+    expect(archive).toContain('修复重启后丢失的会话状态')
+    const resume = host.prompts[0].content[0].text
+    expect(resume).toContain(view.handoffFile)
+    expect(resume).toContain('直接继续执行任务')
+    expect(resume).not.toContain('等操作者确认')
+    const saved = readStateFile(home).sessions[session.id]
+    expect(saved.errorTriggered).toBe(true)
+    expect(saved.requestId).toBe(host.prompts[0].requestId)
+  })
+
+  test('recognizes an exact error token inside a provider HTTP error message', async () => {
+    const { host } = setup({ preemptiveHandoff: false })
+    const session = host.makeSession('session-message-only-limit')
+    host.makeAgent(session.id)
+    rejectedTurn(host, session, 1, { message: '400: {"error":{"code":"session_turn_limit_exceeded"}}' })
+    await flush()
+    expect(host.creates).toHaveLength(1)
+    expect(host.viewOf(session).phase).toBe('transferred')
+  })
+
+  test('ignores ordinary 400 errors, near matches, and tokens in user or assistant text', async () => {
+    const { host } = setup({ preemptiveHandoff: false })
+    const session = host.makeSession('session-no-false-positive')
+    const agent = host.makeAgent(session.id)
+    host.event(session, 'user/message', { content: [{ type: 'text', text: '请解释 session_turn_limit_exceeded' }] })
+    host.event(session, 'assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: 'session_turn_limit_exceeded' }] } })
+    host.event(session, 'tool/result', { content: [{ type: 'text', text: 'session_turn_limit_exceeded' }] })
+    const reasons = [
+      { kind: 'error', error: { code: 'invalid_request_error', message: '400 Bad Request' } },
+      { kind: 'error', error: { code: 'session_turn_limit_exceeded_retry', message: 'limit reached' } },
+      { kind: 'error', error: { message: 'prefix_session_turn_limit_exceeded suffix' } },
+      { kind: 'error', error: { message: 'session_turn_limit_exceeded_suffix' } },
+      { kind: 'error', error: { message: 'SESSION_TURN_LIMIT_EXCEEDED' } },
+      { kind: 'stop', error: { code: 'session_turn_limit_exceeded' } },
+      { kind: 'cancelled', error: { code: 'session_turn_limit_exceeded' } },
+      undefined,
+    ]
+    for (const [index, reason] of reasons.entries()) {
+      host.event(session, 'turn/start', { turn: index + 1 })
+      host.event(session, 'turn/end', { turn: index + 1, reason })
+    }
+    await flush()
+    expect(host.creates).toHaveLength(0)
+    expect(host.prompts).toHaveLength(0)
+    expect(agent.followups).toHaveLength(0)
+  })
+
+  for (const setting of ['enabled', 'autoHandoff']) {
+    test('honors ' + setting + '=false on a genuine session limit error', async () => {
+      const { host } = setup({ preemptiveHandoff: false, [setting]: false })
+      const session = host.makeSession('session-disabled-' + setting)
+      const agent = host.makeAgent(session.id)
+      rejectedTurn(host, session)
+      await flush()
+      expect(host.creates).toHaveLength(0)
+      expect(host.prompts).toHaveLength(0)
+      expect(agent.followups).toHaveLength(0)
+    })
+  }
+
+  test('inherits workspace, current directory, selected preset, model, permissions, and title depth', async () => {
+    const { cwd, host } = setup({ preemptiveHandoff: false })
+    const session = host.makeSession('session-inherit-settings')
+    const source = host.makeAgent(session.id)
+    const workspace = host.makeWorkspace('workspace-api-limit', [session.id])
+    const currentCwd = path.join(cwd, 'nested-project')
+    fs.mkdirSync(currentCwd)
+    host.currentDirectories.set(session.id, currentCwd)
+    host.event(session, 'agent-preset/selected', { agentPreset: 'cordis' })
+    host.event(session, 'session/title', { title: '修复状态恢复 第2次交接' })
+    const selectedModel = { provider: 'test-provider', model: 'test-model', reasoningEffort: 'high' }
+    source.model.select(selectedModel)
+    host.permissionPresetsById.set(session.id, 'read-only')
+    rejectedTurn(host, session)
+    await flush()
+
+    expect(host.creates).toHaveLength(1)
+    const created = host.creates[0]
+    const child = host.sessionsById.get(created.createdId)
+    const childAgent = host.agents.get(created.createdId)
+    expect(created.workspaceId).toBe(workspace.id)
+    expect(created.cwd).toBeUndefined()
+    expect(workspace.sessionIds).toContain(child.id)
+    expect(created.agentPreset).toBe('cordis')
+    expect(child.header.agentPreset).toBe('cordis')
+    expect(host.services.workingDirectory.get(child)).toBe(currentCwd)
+    expect(host.directoryChanges).toEqual([{ sessionId: child.id, cwd: currentCwd }])
+    expect(childAgent.model.current()).toEqual(selectedModel)
+    expect(host.services.permissionPresets.current(child)).toBe('read-only')
+    expect(host.renames).toEqual([{ sessionId: child.id, title: '修复状态恢复 第3次交接' }])
+    expect(host.prompts[0].sessionId).toBe(child.id)
+    expect(source.followups).toHaveLength(0)
+  })
+
+  test('inherits custom sandbox and approval overrides through durable session events', async () => {
+    const { host } = setup({ preemptiveHandoff: false })
+    const session = host.makeSession('session-custom-permission')
+    host.makeAgent(session.id)
+    host.permissionPresetsById.set(session.id, 'custom')
+    host.sandboxModes.set(session.id, 'danger-full-access')
+    host.approvalPolicies.set(session.id, 'never')
+    rejectedTurn(host, session)
+    await flush()
+    const child = host.sessionsById.get(host.creates[0].createdId)
+    expect(child.events.filter((event) => ['sandbox/mode', 'approval/policy'].includes(event.type))
+      .map((event) => ({ type: event.type, data: event.data }))).toEqual([
+      { type: 'sandbox/mode', data: { mode: 'danger-full-access' } },
+      { type: 'approval/policy', data: { policy: 'never' } },
+    ])
+    expect(host.sandboxModes.get(child.id)).toBe('danger-full-access')
+    expect(host.approvalPolicies.get(child.id)).toBe('never')
+    expect(host.permissionSelections).toHaveLength(0)
+    expect(host.prompts).toHaveLength(1)
+  })
+
+  test('uses the configured approval policy when a custom source has no override', async () => {
+    const { host } = setup({ preemptiveHandoff: false })
+    const session = host.makeSession('session-custom-config-policy')
+    host.makeAgent(session.id)
+    host.permissionPresetsById.set(session.id, 'custom')
+    host.sandboxModes.set(session.id, 'read-only')
+    host.services.approval.config.policy = 'never'
+    rejectedTurn(host, session)
+    await flush()
+    const child = host.sessionsById.get(host.creates[0].createdId)
+    expect(host.sandboxModes.get(child.id)).toBe('read-only')
+    expect(host.approvalPolicies.get(child.id)).toBe('never')
+  })
+
+  test('deduplicates repeated errors while prompting, after success, and after reload', async (t) => {
+    const { home, cwd, host } = setup({ preemptiveHandoff: false })
+    const session = host.makeSession('session-deduplicate-errors')
+    host.makeAgent(session.id)
+    let releasePrompt
+    host.promptHook = () => new Promise((resolve) => { releasePrompt = resolve })
+    t.after(() => releasePrompt?.())
+    const event = rejectedTurn(host, session)
+    host.emit(session, event)
+    await flush()
+    host.emit(session, event)
+    await flush()
+    expect(host.creates).toHaveLength(1)
+    expect(host.prompts).toHaveLength(1)
+    releasePrompt()
+    await flush()
+    host.emit(session, event)
+    await flush()
+    expect(host.creates).toHaveLength(1)
+    expect(host.prompts).toHaveLength(1)
+
+    const rebooted = new TestHost({ home, cwd }).load({ preemptiveHandoff: false })
+    rebooted.sessionsById.set(session.id, session)
+    rebooted.makeAgent(session.id)
+    rebooted.emit(session, event)
+    await flush()
+    expect(rebooted.creates).toHaveLength(0)
+    expect(rebooted.prompts).toHaveLength(0)
+    expect(rebooted.viewOf(session).phase).toBe('transferred')
+  })
+
+  for (const retry of ['error replay', 'manual handoff', 'plugin reload']) {
+    test('reuses the continuation and requestId after prompt failure via ' + retry, async () => {
+      const { home, cwd, host } = setup({ preemptiveHandoff: false })
+      const session = host.makeSession('session-prompt-failure-' + retry.replaceAll(' ', '-'))
+      const agent = host.makeAgent(session.id)
+      host.promptFailure = new Error('temporary prompt failure')
+      const event = rejectedTurn(host, session)
+      await flush()
+      expect(host.creates).toHaveLength(1)
+      expect(host.prompts).toHaveLength(1)
+      expect(host.viewOf(session).phase).toBe('failed')
+      const first = host.prompts[0]
+      const stored = readStateFile(home).sessions[session.id]
+      expect(stored.newSessionId).toBe(first.sessionId)
+      expect(stored.requestId).toBe(first.requestId)
+      expect(first.requestId.length).toBeGreaterThan(0)
+      host.promptFailure = undefined
+      let active = host
+      if (retry === 'plugin reload') {
+        active = new TestHost({ home, cwd }).load({ preemptiveHandoff: false })
+        active.sessionsById = host.sessionsById
+        active.agents = host.agents
+        active.emit(session, event)
+      } else if (retry === 'manual handoff') {
+        expect((await active.post('handoff', { sessionId: session.id })).status).toBe(200)
+      } else active.emit(session, event)
+      await flush()
+      const resumed = active.prompts.at(-1)
+      expect(resumed.sessionId).toBe(first.sessionId)
+      expect(resumed.requestId).toBe(first.requestId)
+      expect(host.creates).toHaveLength(1)
+      if (active !== host) expect(active.creates).toHaveLength(0)
+      else expect(host.prompts).toHaveLength(2)
+      expect(active.viewOf(session).phase).toBe('transferred')
+      expect(agent.followups).toHaveLength(0)
+    })
+  }
+
+  test('does not prompt with partial inherited settings and retries the same child', async () => {
+    const { host } = setup({ preemptiveHandoff: false })
+    const session = host.makeSession('session-model-inheritance-failure')
+    const source = host.makeAgent(session.id)
+    const model = { provider: 'test-provider', model: 'test-model' }
+    source.model.select(model)
+    host.modelFailure = new Error('temporary model selection failure')
+    const event = rejectedTurn(host, session)
+    await flush()
+    expect(host.creates).toHaveLength(1)
+    expect(host.prompts).toHaveLength(0)
+    expect(host.viewOf(session).phase).toBe('failed')
+    host.modelFailure = undefined
+    host.emit(session, event)
+    await flush()
+    expect(host.creates).toHaveLength(1)
+    expect(host.agents.get(host.creates[0].createdId).model.current()).toEqual(model)
+    expect(host.prompts).toHaveLength(1)
+    expect(host.viewOf(session).phase).toBe('transferred')
+  })
+
+  test('does not create a continuation until fallback history is fully written', async () => {
+    const { cwd, host } = setup({ preemptiveHandoff: false })
+    const session = host.makeSession('session-fallback-write-failure')
+    const agent = host.makeAgent(session.id)
+    const blocked = path.join(cwd, 'tmp')
+    fs.writeFileSync(blocked, 'a file blocks the handoff directory', 'utf8')
+    const event = rejectedTurn(host, session)
+    await flush()
+    expect(host.viewOf(session).phase).toBe('failed')
+    expect(host.creates).toHaveLength(0)
+    expect(host.createRequests).toHaveLength(0)
+    expect(host.prompts).toHaveLength(0)
+    expect(agent.followups).toHaveLength(0)
+    fs.unlinkSync(blocked)
+    host.emit(session, event)
+    await flush()
+    expect(host.creates).toHaveLength(1)
+    expect(host.viewOf(session).phase).toBe('transferred')
+  })
+
+  test('stops a continuation rejected before its first assistant reply from spawning a loop', async () => {
+    const { host } = setup({ preemptiveHandoff: false })
+    const session = host.makeSession('session-parent-loop-guard')
+    host.makeAgent(session.id)
+    rejectedTurn(host, session)
+    await flush()
+    const child = host.sessionsById.get(host.creates[0].createdId)
+    const event = rejectedTurn(host, child)
+    await flush()
+    host.emit(child, event)
+    await flush()
+    expect(host.creates).toHaveLength(1)
+    expect(host.prompts).toHaveLength(1)
+    expect(host.agents.get(child.id).followups).toHaveLength(0)
+    expect(host.viewOf(child).phase).toBe('failed')
+    expect(host.viewOf(child).note).toContain('再次被限额拒绝')
+  })
+
+  test('allows a productive continuation to hand off again with the next title depth', async () => {
+    const { host } = setup({ preemptiveHandoff: false })
+    const session = host.makeSession('session-productive-chain')
+    host.makeAgent(session.id)
+    host.event(session, 'session/title', { title: '完成恢复流程' })
+    rejectedTurn(host, session)
+    await flush()
+    const child = host.sessionsById.get(host.creates[0].createdId)
+    await host.turns(child, 1, 1)
+    rejectedTurn(host, child, 2)
+    await flush()
+    expect(host.creates).toHaveLength(2)
+    expect(host.renames.at(-1).title).toBe('完成恢复流程 第2次交接')
+  })
+
+  test('ignores a subagent session limit error', async () => {
+    const { host } = setup({ preemptiveHandoff: false })
+    const session = host.makeSession('session-subagent-limit', { origin: 'subagent' })
+    const agent = host.makeAgent(session.id)
+    rejectedTurn(host, session)
+    await flush()
+    expect(host.creates).toHaveLength(0)
+    expect(host.prompts).toHaveLength(0)
+    expect(agent.followups).toHaveLength(0)
+  })
+})
+
+describe('agent-to-agent target and source contract', () => {
+  test('passes the live goal and source id to the child, keeping its canonical URI in the file', async () => {
+    const { host } = setup({ preemptiveHandoff: false })
+    const id = 'session-f2450009-cd39-4e6b-b120-2452e711f9e1'
+    const session = host.makeSession(id)
+    const agent = host.makeAgent(id)
+    host.services.goals = { get: sourceAgent => {
+      expect(sourceAgent).toBe(agent)
+      return { goal: { phase: 'active', objective: '补齐来源深链接，精简为接手agent任务，完成热更新，继续处理 dsh-session:InNlc3Npb24tcmVsYXRlZCI 中的任务' } }
+    } }
+    host.event(session, 'user/message', { content: [{ type: 'text', text: '较早的旧目标' }] })
+    rejectedTurn(host, session)
+    await flush()
+    expect(host.prompts).toHaveLength(1)
+    const prompt = host.prompts[0].content[0].text
+    expect(prompt).toContain('上一会话：' + id)
+    expect(prompt).toContain('目标：补齐来源深链接，精简为接手agent任务，完成热更新')
+    expect(prompt).toContain('继续处理 session-related 中的任务')
+    expect(prompt).not.toContain('dsh-session:')
+    const file = host.viewOf(session).handoffFile
+    const body = fs.readFileSync(file, 'utf8')
+    const uri = body.split('\n').find(line => line.startsWith('引用：')).slice(3)
+    expect(JSON.parse(Buffer.from(uri.slice(12), 'base64url').toString('utf8'))).toBe(id)
+    expect(body).toContain('目标：补齐来源深链接，精简为接手agent任务，完成热更新')
+    expect(body).toContain('继续处理 dsh-session:InNlc3Npb24tcmVsYXRlZCI 中的任务')
   })
 })
